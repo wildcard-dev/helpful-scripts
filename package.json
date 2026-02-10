@@ -1,0 +1,21 @@
+{
+  "name": "helpful-scripts",
+  "version": "1.0.0",
+  "description": "Collection of helpful automation scripts",
+  "main": "screenshot-sitemap.js",
+  "scripts": {
+    "screenshot": "node screenshot-sitemap.js"
+  },
+  "dependencies": {
+    "puppeteer": "^21.11.0",
+    "xml2js": "^0.6.2"
+  },
+  "keywords": [
+    "screenshot",
+    "sitemap",
+    "automation",
+    "puppeteer"
+  ],
+  "author": "",
+  "license": "MIT"
+}
