@@ -1,0 +1,132 @@
+name: Wildcard security
+on:
+  pull_request:
+  push:
+    branches: ['main']
+  schedule:
+    - cron: '50 9 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wildcard-security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    if: github.repository_owner == 'wildcard-dev' && !startsWith(github.event.repository.name, 'harness-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Detect secrets in tracked files and commit history
+        id: secrets
+        working-directory: ${{ runner.temp }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 -o gl.tgz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gl.tgz' | sha256sum -c -
+          tar xzf gl.tgz gitleaks
+          printf '[extend]\nuseDefault = true\n' > defaults.toml
+          touch empty.ignore
+          range=HEAD
+          if [[ -n "$BASE" ]]; then range="$BASE..$TIP"; fi
+          found=0
+          scan() {
+            local rc=0
+            ./gitleaks "$@" --config "$PWD/defaults.toml" --gitleaks-ignore-path "$PWD/empty.ignore" \
+              --ignore-gitleaks-allow --redact=100 --exit-code 42 "$GITHUB_WORKSPACE" >/dev/null 2>&1 || rc=$?
+            case "$rc" in
+              0) echo "Gitleaks $1 completed without alerts." ;;
+              42) echo "::error::Potential secret detected by Gitleaks ($1). Inspect privately and rotate any exposed credentials."; found=1 ;;
+              *) echo "::error::Gitleaks $1 failed to complete (exit $rc)."; exit 1 ;;
+            esac
+          }
+          scan dir
+          scan git --log-opts="$range"
+          exit "$found"
+
+      - name: Check dependencies for known vulnerabilities and scan infrastructure
+        if: ${{ !cancelled() && steps.secrets.outcome != 'skipped' }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          url=https://github.com/aquasecurity/trivy/releases/download/v0.77.0
+          file=trivy_0.77.0_Linux-64bit.tar.gz
+          curl -fsSL --retry 3 "$url/trivy_0.77.0_checksums.txt" -o sums
+          echo '8bae635124385ea8e63dfbf5308ea30df8de6326a01be38368360b67de65977a  sums' | sha256sum -c -
+          curl -fsSL --retry 3 "$url/$file" -o "$file"
+          awk -v f="$file" '$2 == f {print $1 "  " f}' sums | sha256sum -c -
+          tar xzf "$file" trivy
+          touch empty.ignore
+          trap 'rm -f results.json' EXIT
+          ./trivy fs --scanners vuln,misconfig --no-progress --skip-version-check --disable-telemetry \
+            --include-dev-deps --offline-scan --ignorefile "$PWD/empty.ignore" --timeout 12m \
+            --format json --output results.json "$GITHUB_WORKSPACE" 2>/dev/null || {
+              echo "::error::Trivy scan or database update failed. No clean result was recorded."
+              exit 1
+            }
+          jq -e '.SchemaVersion != null' results.json >/dev/null
+          jq -r '
+            [.Results[]? | .Vulnerabilities[]?, .Misconfigurations[]?] as $issues |
+            "### Security scan",
+            "Dependency targets analyzed: \([.Results[]? | select(.Class == "lang-pkgs" or .Class == "os-pkgs")] | length)",
+            "Configuration targets analyzed: \([.Results[]? | select(.Class == "config")] | length)",
+            "Findings by severity:",
+            ($issues | group_by(.Severity)[] | "- \(.[0].Severity): \(length)"),
+            "High and critical finding IDs (first 100):",
+            ([$issues[] | select(.Severity == "HIGH" or .Severity == "CRITICAL") |
+              (.VulnerabilityID // .ID) | select(test("^[A-Za-z0-9_.:-]+$"))] | unique | .[:100][] | "- \(.)")
+          ' results.json >> "$GITHUB_STEP_SUMMARY"
+          if jq -e 'any(.Results[]? | .Vulnerabilities[]?, .Misconfigurations[]?;
+            .Severity == "HIGH" or .Severity == "CRITICAL")' results.json >/dev/null; then
+            echo "::error::High or critical findings. See the job summary and inspect locally with Trivy."
+            exit 1
+          fi
+
+      - name: Scan source code with Semgrep Community Edition
+        if: ${{ !cancelled() && steps.secrets.outcome != 'skipped' }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          image=semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+          docker pull "$image"
+          mkdir rules
+          curl -fsSL --retry 3 https://codeload.github.com/semgrep/semgrep-rules/tar.gz/d04ae90ca63c7719a4a679485b2adce9b34599b5 \
+            | tar -xz --strip-components=1 -C rules
+          # Use only upstream security rules. Mount the checkout read-only with no network or tokens.
+          mapfile -t configs < <(cd rules && find . -type d -name security -printf '--config=/rules/%P\n' | sort)
+          test "${#configs[@]}" -gt 0
+          trap 'rm -f code.json' EXIT
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$PWD/rules:/rules:ro" -w /src \
+            "$image" semgrep scan --metrics=off --disable-version-check --no-git-ignore --quiet \
+            --exclude=.git --exclude=node_modules --exclude=vendor --exclude='*.min.js' \
+            --json "${configs[@]}" . >code.json 2>/dev/null || {
+              echo "::error::Semgrep did not complete. No clean result was recorded."
+              exit 1
+            }
+          jq -e '(.results | type) == "array" and (.paths.scanned | type) == "array"' code.json >/dev/null
+          jq -r '
+            "### Source security",
+            "Files scanned: \(.paths.scanned|length). Diagnostics: \(.errors|length).",
+            "Findings by severity:",
+            (.results | group_by(.extra.severity)[] | "- \(.[0].extra.severity): \(length)"),
+            "Error rule IDs (first 100):",
+            ([.results[] | select(.extra.severity=="ERROR") | .check_id |
+              select(test("^[A-Za-z0-9_.:-]+$"))] | unique | .[:100][] | "- \(.)")
+          ' code.json >> "$GITHUB_STEP_SUMMARY"
+          if jq -e 'any(.results[]; .extra.severity == "ERROR")' code.json >/dev/null; then
+            echo "::error::Semgrep found error-level issues. See rule IDs in the job summary."
+            exit 1
+          fi
